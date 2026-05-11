@@ -1,0 +1,235 @@
+---
+title: "Assignment B - SQLite Database Normalization in 3NF"
+author: "31040462"
+output: html_document
+---
+
+```{r}
+# Load libraries
+library(tidyverse)
+library(DBI)
+library(RSQLite)
+```
+
+## Read in the dataset
+```{r}
+# Read CSV file
+health_data <- read.csv(
+  "C:/Users/31040462/Desktop/Database Theory/Big_City_Health_Dataset/Big_Cities_Health_Data_Inventory.csv", 
+  stringsAsFactors = FALSE)
+
+# View structure
+str(health_data)
+
+# Preview dataset
+head(health_data)
+```
+
+## Decompose Compound Attributes
+
+The original dataset contains repeated and redundant information.
+To satisfy Third Normal Form (3NF), the data is decomposed into separate tables.
+
+```{r}
+# Split Place into City, State and County
+health_data <- health_data |>
+  separate(
+    Place,
+    into = c("City", "State", "County"),
+    sep = ", ",
+    remove = FALSE,
+    fill = "right",
+    extra = "merge") |>
+  # extract county name
+  mutate(
+    County = str_extract(City, "(?<=\\().*?(?=\\))"),
+    City = str_trim(str_remove(City, "\\(.*?\\)"))
+  )
+
+# View cleaned columns
+head(health_data[, c("Place", "City", "County", "State")])
+
+```
+
+
+## Create Dimension Tables
+
+```{r}
+# Location Table
+Location <- health_data |> 
+  distinct(City, County, State) |>
+  arrange(City) |>
+  mutate(LocationID = row_number()) 
+
+# Indicators Table
+indicators <- health_data |>
+  distinct(`Indicator.Category`, Indicator, `BCHC.Requested.Methodology`, 
+           Source, Methods, Notes) |>
+  mutate(IndicatorID = row_number())
+
+# Demographics Table
+demographics <- health_data |>
+  distinct(Gender, `Race..Ethnicity`) |>
+  mutate(DemoID = row_number())
+
+
+# Create fact table
+measurements <-health_data |>
+  left_join(Location, by = c("City", "County", "State"), relationship = "many-to-many") |>
+
+  left_join(indicators, by = c("Indicator.Category", "Indicator"), relationship = "many-to-many") |>
+  
+  left_join(demographics, by = c("Gender", "Race..Ethnicity"), relationship = "many-to-many") |>
+  
+  select(LocationID, IndicatorID, DemoID, Year, Value)
+
+```
+
+
+## Connect to SQLite Database
+
+```{r}
+# Connect to database
+con <- dbConnect(RSQLite::SQLite(), "BigCitiesHealth.db")
+
+# Drop tables if they exist (for re-running)
+dbExecute(con, "DROP TABLE IF EXISTS Measurements;")
+dbExecute(con, "DROP TABLE IF EXISTS Demographics;")
+dbExecute(con, "DROP TABLE IF EXISTS Indicators;")
+dbExecute(con, "DROP TABLE IF EXISTS Location;")
+
+# Enable foreign keys
+
+dbExecute(con, "PRAGMA foreign_keys = ON;")
+```
+
+## Create Database Schema (DDL)
+
+```{r}
+
+# 1. Location 
+dbExecute(con, "
+CREATE TABLE Location (
+    LocationID INTEGER PRIMARY KEY,
+    City TEXT,
+    County TEXT,
+    State TEXT,
+    UNIQUE(City, State)
+);")
+
+# 2. Indicators
+dbExecute(con, "
+CREATE TABLE Indicators (
+    IndicatorID INTEGER PRIMARY KEY,
+    \"Indicator.Category\" TEXT,
+    Indicator TEXT,
+    \"BCHC.Requested.Methodology\" TEXT,
+    Source TEXT,
+    Methods TEXT,
+    Notes TEXT
+);")
+
+# 3. Demographics
+dbExecute(con, "
+CREATE TABLE Demographics (
+    DemoID INTEGER PRIMARY KEY,
+    Gender TEXT CHECK(Gender IN ('Male', 'Female', 'Both')),
+    \"Race..Ethnicity\" TEXT,
+    UNIQUE(Gender, \"Race..Ethnicity\")
+);")
+
+# 4. Measurements (Fact Table)
+dbExecute(con, "
+CREATE TABLE Measurements (
+    MeasurementID INTEGER PRIMARY KEY,
+    LocationID INTEGER,
+    IndicatorID INTEGER,
+    DemoID INTEGER,
+    Year TEXT NOT NULL,
+    Value REAL CHECK(Value >= 0),
+    
+    FOREIGN KEY (LocationID) REFERENCES Location(LocationID) ON DELETE RESTRICT ON UPDATE CASCADE,
+    FOREIGN KEY (IndicatorID) REFERENCES Indicators(IndicatorID) ON DELETE RESTRICT ON UPDATE CASCADE,
+    FOREIGN KEY (DemoID) REFERENCES Demographics(DemoID) ON DELETE RESTRICT ON UPDATE CASCADE
+);")
+
+```
+
+## Load data into tables
+```{r}
+
+# Loading data
+dbWriteTable(con, "Location", Location, append = TRUE, row.names = FALSE)
+dbWriteTable(con, "Indicators", indicators, append = TRUE, row.names = FALSE)
+dbWriteTable(con, "Demographics", demographics, append = TRUE, row.names = FALSE)
+dbWriteTable(con, "Measurements", measurements, append = TRUE, row.names = FALSE)
+
+print("Database successfully created and populated!")
+```
+
+### Verify tables are created
+```{r}
+DBI::dbListTables(con)
+```
+
+## Perform joins using all tables
+
+```{r}
+# Join 1: All tables together
+result1 <- dbGetQuery(con, "
+SELECT 
+  l.City, 
+  i.\"Indicator.Category\" AS Indicator_Category,
+  i.Indicator,
+  d.Gender, 
+  d.\"Race..Ethnicity\",
+  m.Year, 
+  m.Value
+FROM Measurements m
+JOIN Location l ON m.LocationID = l.LocationID
+JOIN Indicators i ON m.IndicatorID = i.IndicatorID
+JOIN Demographics d ON m.DemoID = d.DemoID
+LIMIT 5;
+")
+
+# Join 2: Average Value by City and Indicator Category
+result2 <- dbGetQuery(con, "
+SELECT 
+  l.City, 
+  i.\"Indicator.Category\",
+  AVG(m.Value) as Avg_Value,
+  COUNT(*) as RecordCount
+FROM Measurements m
+JOIN Location l ON m.LocationID = l.LocationID
+JOIN Indicators i ON m.IndicatorID = i.IndicatorID
+GROUP BY l.City, i.\"Indicator.Category\"
+ORDER BY Avg_Value DESC
+LIMIT 10;
+")
+
+# Join 3: Using Demographics
+result3 <- dbGetQuery(con, "
+SELECT 
+ d.\"Race..Ethnicity\",
+ AVG(m.Value) as Avg_Value
+FROM Measurements m
+JOIN Demographics d ON m.DemoID = d.DemoID
+WHERE d.\"Race..Ethnicity\" IS NOT NULL
+GROUP BY d.\"Race..Ethnicity\"
+ORDER BY Avg_Value DESC;")
+
+head(result1)
+head(result2)
+head(result3)
+```
+
+### Verify tables in the database
+```{r}
+DBI::dbListTables(con)
+```
+
+### Disconnect from the database
+```{r}
+DBI::dbDisconnect(con)
+```
+
